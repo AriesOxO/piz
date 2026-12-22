@@ -32,7 +32,15 @@ fn generate_bash_zsh(eval_path: &str) -> String {
 #   eval "$(piz init bash)"
 
 piz() {{
-  if [ "$1" = "init" ] || [ "$1" = "config" ] || [ "$1" = "chat" ] || \
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --pipe|--eval|-e|--explain|--explain=*|-h|--help|-V|--version)
+        command piz "$@"
+        return ;;
+    esac
+  done
+  if [ "$#" -eq 0 ] || [ "$1" = "init" ] || [ "$1" = "config" ] || [ "$1" = "chat" ] || \
      [ "$1" = "fix" ] || [ "$1" = "clear-cache" ] || [ "$1" = "completions" ] || \
      [ "$1" = "history" ] || [ "$1" = "update" ]; then
     command piz "$@"
@@ -66,6 +74,17 @@ fn generate_fish(eval_path: &str) -> String {
 #   piz init fish | source
 
 function piz
+  if test (count $argv) -eq 0
+    command piz
+    return
+  end
+  for arg in $argv
+    switch "$arg"
+      case --pipe --eval -e --explain '--explain=*' -h --help -V --version
+        command piz $argv
+        return
+    end
+  end
   if test (count $argv) -gt 0
     switch $argv[1]
       case init config chat fix clear-cache completions history update
@@ -103,7 +122,8 @@ fn generate_powershell(eval_path: &str) -> String {
 function Invoke-Piz {{
   param([Parameter(ValueFromRemainingArguments)][string[]]$Args)
   $subcommands = @('init','config','chat','fix','clear-cache','completions','history','update')
-  if ($Args.Count -gt 0 -and $subcommands -contains $Args[0]) {{
+  $direct = @('--pipe','--eval','-e','--explain','-h','--help','-V','--version')
+  if (!$Args.Count -or $subcommands -contains $Args[0] -or ($Args | Where-Object {{ $_ -in $direct -or $_ -like '--explain=*' }})) {{
     & piz.exe @Args
     return
   }}

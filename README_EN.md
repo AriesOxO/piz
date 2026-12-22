@@ -29,7 +29,7 @@
 ```
 $ piz list all files larger than 100MB
   ➜ find . -size +100M -type f
-  [Y] Execute  [n] Cancel  [e] Edit  [r] Regenerate
+  Execute  > Cancel  Edit  Regenerate
 ```
 
 ## Features
@@ -42,7 +42,7 @@ $ piz list all files larger than 100MB
 - **Command Fix** - Auto-diagnose and fix failed commands with `piz fix`, with auto-retry (up to 3 attempts)
 - **Interactive Chat** - Multi-turn chat mode with context (`piz chat`), with `/help`, `/clear`, `/history` commands and persistent history
 - **Multi-Candidate** - Generate multiple command options with `-n` and pick your preferred one
-- **Regenerate** - Not happy with the result? Press `[r]` to skip cache and re-query the LLM
+- **Regenerate** - Not happy with the result? Use ↑↓ to select Regenerate and press Enter to skip cache and re-query the LLM
 - **Local Cache** - SQLite cache with TTL + LRU eviction, model isolation (switching models auto-invalidates old cache), repeated queries return instantly
 - **Command Validation** - Auto-sanitizes LLM output artifacts (leading garbage chars), blocks empty/no-op commands, improves compatibility with smaller models
 - **Execution History** - Track all executed commands with `piz history`, searchable
@@ -98,7 +98,7 @@ Download binaries or `.msi` (Windows) from [Releases](https://github.com/AriesOx
 
 ### Setup
 
-Run any command and the interactive setup wizard will start automatically:
+The first interactive translation starts the setup wizard. Run `piz config --init` before using `--pipe`.
 
 ```
 $ piz list files
@@ -117,9 +117,9 @@ No configuration found. Let's set up piz for the first time.
     Zhipu-GLM / Qianfan / DashScope / Mistral / Together
     Minimax / BytePlus / Custom URL
 ? API base URL: https://api.siliconflow.cn
-? API key: sk-xxxxx
+? API key: (hidden)
 ? Model name: Qwen/Qwen3-8B
-? Auto-execute safe commands without confirmation? Yes
+? Auto-execute allowlisted read-only commands? No
 
   ✔ Config saved
 ```
@@ -182,7 +182,7 @@ Type your request, or 'exit'/'quit' to leave.
 
 > list all running docker containers
   ➜ docker ps
-  [Y] Execute  [n] Cancel  [e] Edit
+  Execute  > Cancel  Edit
 
 > only show the names
   ➜ docker ps --format '{{.Names}}'
@@ -256,7 +256,7 @@ pc                           # Same as: piz chat
 ```bash
 # Output only the command, no UI — useful for scripting
 piz --pipe list all rust files   # → find . -name "*.rs"
-eval $(echo "list files" | piz --pipe)  # Execute directly
+echo "list files" | piz --pipe  # Review the command before running it
 ```
 
 ### Configuration management
@@ -288,12 +288,7 @@ piz --version                      # Show version
 piz update                  # Interactive: check latest version and upgrade
 ```
 
-`piz update` checks GitHub Releases for the latest version. If a new version is available, you can choose between two upgrade methods:
-
-1. **Overwrite install** — replace the current binary in-place
-2. **Uninstall then reinstall** — remove old version first, then install new
-
-Both methods include automatic rollback on failure.
+`piz update` finds the GitHub release for your operating system and architecture. After confirmation, it downloads the package and verifies its SHA-256 checksum before replacing the executable.
 
 ### Automatic update check
 
@@ -371,7 +366,7 @@ Config file: `~/.piz/config.toml`
 default_backend = "openai"
 cache_ttl_hours = 48           # Cache TTL (2 days)
 cache_max_entries = 1000       # Maximum cache entries (LRU eviction)
-auto_confirm_safe = true       # Auto-execute safe commands
+auto_confirm_safe = false      # Only allowlisted read-only commands qualify
 language = "zh"                # UI language: zh / en
 chat_history_size = 20         # Max chat history messages
 

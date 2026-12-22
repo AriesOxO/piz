@@ -190,7 +190,7 @@ pub fn init_config() -> Result<()> {
     // Step 3: auto_confirm
     let auto_confirm = dialoguer::Confirm::new()
         .with_prompt(tr.auto_confirm_prompt)
-        .default(true)
+        .default(false)
         .interact()?;
 
     // Step 4: additional backends
@@ -262,17 +262,14 @@ pub fn init_config() -> Result<()> {
         content.push_str(&format!("\n{}", ollama_section));
     }
 
-    std::fs::write(&path, &content)?;
+    parse_config(&content).map_err(|_| anyhow::anyhow!("Invalid configuration, file unchanged"))?;
+    write_config_securely(&path, &content)?;
 
     println!();
     println!("  {} {}", tr.config_saved, path.display());
     println!();
 
-    match parse_config(&content) {
-        Ok(_) => println!("  {}", tr.config_validated),
-        Err(e) => println!("  ⚠ {}", e),
-    }
-
+    println!("  {}", tr.config_validated);
     println!();
     println!("  {} {}", tr.config_edit_hint, path.display());
     println!("  {}", tr.config_rerun_hint);
@@ -335,13 +332,7 @@ fn collect_openai_config(tr: &i18n::T) -> Result<String> {
         .with_initial_text(default_url)
         .interact_text()?;
 
-    let api_key: String = dialoguer::Input::new()
-        .with_prompt(format!("  {}", tr.api_key_prompt))
-        .interact_text()?;
-
-    if api_key.is_empty() {
-        anyhow::bail!("API key cannot be empty");
-    }
+    let api_key = prompt_api_key(tr)?;
 
     let model: String = dialoguer::Input::new()
         .with_prompt(format!("  {}", tr.model_prompt))
@@ -364,13 +355,7 @@ fn collect_claude_config(tr: &i18n::T) -> Result<String> {
     println!();
     println!("  -- Claude --");
 
-    let api_key: String = dialoguer::Input::new()
-        .with_prompt(format!("  {}", tr.api_key_prompt))
-        .interact_text()?;
-
-    if api_key.is_empty() {
-        anyhow::bail!("API key cannot be empty");
-    }
+    let api_key = prompt_api_key(tr)?;
 
     let model: String = dialoguer::Input::new()
         .with_prompt(format!("  {}", tr.model_prompt))
@@ -403,13 +388,7 @@ fn collect_gemini_config(tr: &i18n::T) -> Result<String> {
     println!();
     println!("  -- Google Gemini --");
 
-    let api_key: String = dialoguer::Input::new()
-        .with_prompt(format!("  {}", tr.api_key_prompt))
-        .interact_text()?;
-
-    if api_key.is_empty() {
-        anyhow::bail!("API key cannot be empty");
-    }
+    let api_key = prompt_api_key(tr)?;
 
     let model: String = dialoguer::Input::new()
         .with_prompt(format!("  {}", tr.model_prompt))
@@ -421,6 +400,37 @@ fn collect_gemini_config(tr: &i18n::T) -> Result<String> {
         toml_escape(&api_key),
         toml_escape(&model)
     ))
+}
+
+fn prompt_api_key(tr: &i18n::T) -> Result<String> {
+    let key = dialoguer::Password::new()
+        .with_prompt(format!("  {}", tr.api_key_prompt))
+        .report(false)
+        .interact()?;
+    if key.trim().is_empty() {
+        anyhow::bail!("API key cannot be empty");
+    }
+    Ok(key.trim().to_string())
+}
+
+fn write_config_securely(path: &std::path::Path, content: &str) -> Result<()> {
+    use std::io::Write;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(content.as_bytes())?;
+    Ok(())
 }
 
 fn collect_ollama_config(tr: &i18n::T) -> Result<String> {

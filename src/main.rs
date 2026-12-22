@@ -67,6 +67,7 @@ async fn run() -> Result<()> {
     }
 
     let cli = Cli::parse();
+    cli.validate().map_err(anyhow::Error::msg)?;
 
     // Handle completions before loading config (no config needed)
     if let Some(Commands::Completions { shell }) = &cli.command {
@@ -141,7 +142,31 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    // Load config (auto-triggers init wizard if missing)
+    // Main flow: natural language → command
+    let mut query = cli.query.join(" ");
+
+    // In pipe mode, read from stdin if no query args
+    use std::io::IsTerminal;
+    if cli.pipe && query.is_empty() && !std::io::stdin().is_terminal() {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+        query = buf.trim().to_string();
+    }
+
+    if cli.command.is_none() && cli.explain.is_none() && query.trim().is_empty() {
+        if cli.pipe {
+            anyhow::bail!(
+                "管道模式需要查询文本或 stdin 输入 / Pipe mode requires a query or stdin input"
+            );
+        }
+        Cli::parse_from(["piz", "--help"]);
+        return Ok(());
+    }
+
+    if cli.pipe && !config::config_path()?.exists() {
+        anyhow::bail!("请先运行 / Run `piz config --init` first");
+    }
+
     let cfg = config::load_config()?;
     let lang = Lang::from_code(&cfg.language);
     let tr = i18n::t(lang);
@@ -212,21 +237,6 @@ async fn run() -> Result<()> {
             .await;
     }
 
-    // Main flow: natural language → command
-    let mut query = cli.query.join(" ");
-
-    // In pipe mode, read from stdin if no query args
-    if cli.pipe && query.is_empty() {
-        let mut buf = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
-        query = buf.trim().to_string();
-    }
-
-    if query.is_empty() {
-        Cli::parse_from(["piz", "--help"]);
-        return Ok(());
-    }
-
     let ctx = context::collect_context();
 
     // Create backend early (needed for both cache hits and LLM calls, for auto-fix)
@@ -247,19 +257,17 @@ async fn run() -> Result<()> {
 
     let detail_active = cli.detail || cfg.show_explanation;
 
-    // Main command loop — supports regeneration when user selects [r]
+    // Main command loop — supports regeneration from the confirmation menu
     let mut skip_cache = false;
     let result = 'main_loop: loop {
         // ── Phase 1: Try cache (unless regenerating) ──
-        if !skip_cache {
+        let cached = if !skip_cache && cli.candidates == 1 {
             if let Some(ref c) = cache {
                 if let Some((cached_cmd, cached_danger, cached_explanation)) =
                     c.get(&query, &ctx.os, &ctx.shell)?
                 {
                     // Re-validate injection detection on cached commands
                     if let Some(reason) = danger::detect_injection(&cached_cmd) {
-                        ui::print_danger(tr);
-                        ui::print_info(reason.message(tr));
                         let _ = c.delete(&query, &ctx.os, &ctx.shell);
                         anyhow::bail!("Cached command blocked: {}", reason.message(tr));
                     }
@@ -286,135 +294,103 @@ async fn run() -> Result<()> {
                         cached_explanation
                     };
 
-                    let explanation_ref = if detail_active && !explanation.is_empty() {
-                        Some(explanation.as_str())
-                    } else {
-                        None
-                    };
-
-                    // Pipe mode: output only the command
-                    if cli.pipe {
-                        if let Some(expl) = explanation_ref {
-                            eprintln!("{}", expl);
-                        }
-                        println!("{}", cached_cmd);
-                        break 'main_loop Ok(());
+                    if !cli.pipe {
+                        ui::print_cached(tr);
                     }
-
-                    ui::print_cached(tr);
-                    let regex_danger = danger::detect_danger_regex(&cached_cmd);
-                    let llm_danger = DangerLevel::from_str_level(&cached_danger);
-                    let final_danger = regex_danger.max(llm_danger);
-
-                    // Eval mode for cached commands
-                    if cli.eval {
-                        let regenerate = handle_eval_mode(
-                            &cached_cmd,
-                            final_danger,
-                            cfg.auto_confirm_safe,
-                            tr,
-                            explanation_ref,
-                        )
-                        .await?;
-                        if regenerate {
-                            let _ = c.delete(&query, &ctx.os, &ctx.shell);
-                            skip_cache = true;
-                            continue 'main_loop;
-                        }
-                        break 'main_loop Ok(());
-                    }
-
-                    let ec = ExecContext {
-                        backend: backend.as_ref(),
-                        ctx: &ctx,
-                        tr,
-                        lang: lang.code(),
-                        auto_confirm: cfg.auto_confirm_safe,
-                    };
-                    let regenerate = handle_command_with_autofix(
-                        &cached_cmd,
-                        final_danger,
-                        &ec,
-                        explanation_ref,
-                    )
-                    .await?;
-                    if regenerate {
-                        let _ = c.delete(&query, &ctx.os, &ctx.shell);
-                        skip_cache = true;
-                        continue 'main_loop;
-                    }
-                    break 'main_loop Ok(());
+                    Some((
+                        cached_cmd,
+                        DangerLevel::from_str_level(&cached_danger),
+                        explanation,
+                    ))
+                } else {
+                    None
                 }
+            } else {
+                None
             }
-        }
-
-        // ── Phase 2: Call LLM ──
-        let prev_context = executor::load_last_exec()
-            .ok()
-            .map(|last| llm::prompt::PrevContext {
-                command: last.command,
-                exit_code: last.exit_code,
-                stdout_preview: last.stdout.lines().take(3).collect::<Vec<_>>().join("\n"),
-            });
-
-        let candidates = cli.candidates.clamp(1, 5);
-
-        let (system_prompt, user_prompt) = if candidates > 1 {
-            llm::prompt::build_multi_candidate_prompt(
-                &ctx,
-                &query,
-                lang.code(),
-                candidates,
-                prev_context.as_ref(),
-            )
         } else {
-            llm::prompt::build_translate_prompt_with_context(
-                &ctx,
-                &query,
-                lang.code(),
-                prev_context.as_ref(),
-            )
+            None
         };
-
-        // Augment prompt with explanation request if detail mode is active
-        let system_prompt = if detail_active {
-            llm::prompt::augment_prompt_with_explanation(&system_prompt, lang.code())
+        let from_cache = cached.is_some();
+        let (command, llm_danger, explanation) = if let Some(hit) = cached {
+            hit
         } else {
-            system_prompt
-        };
+            // ── Phase 2: Call LLM ──
+            let prev_context =
+                executor::load_last_exec()
+                    .ok()
+                    .map(|last| llm::prompt::PrevContext {
+                        command: last.command,
+                        exit_code: last.exit_code,
+                        stdout_preview: last.stdout.lines().take(3).collect::<Vec<_>>().join("\n"),
+                    });
 
-        if cli.verbose {
-            eprintln!(
-                "[verbose] system prompt length: {} chars",
-                system_prompt.len()
-            );
-            eprintln!("[verbose] user prompt: {}", user_prompt);
-        }
+            let candidates = cli.candidates;
 
-        let spinner_msg = if skip_cache {
-            tr.regenerating
-        } else {
-            tr.thinking
-        };
-        let response = if cli.pipe {
-            backend.chat(&system_prompt, &user_prompt).await?
-        } else {
-            let spinner = ui::create_spinner(spinner_msg);
-            let r = backend.chat(&system_prompt, &user_prompt).await?;
-            spinner.finish_and_clear();
-            r
-        };
+            let (system_prompt, user_prompt) = if candidates > 1 {
+                llm::prompt::build_multi_candidate_prompt(
+                    &ctx,
+                    &query,
+                    lang.code(),
+                    candidates,
+                    prev_context.as_ref(),
+                )
+            } else {
+                llm::prompt::build_translate_prompt_with_context(
+                    &ctx,
+                    &query,
+                    lang.code(),
+                    prev_context.as_ref(),
+                )
+            };
 
-        if cli.verbose {
-            eprintln!("[verbose] response: {}", response);
-        }
+            // Augment prompt with explanation request if detail mode is active
+            let system_prompt = if detail_active {
+                llm::prompt::augment_prompt_with_explanation(&system_prompt, lang.code())
+            } else {
+                system_prompt
+            };
 
-        // Multi-candidate selection or single-command parsing
-        let (command, llm_danger, explanation) = if candidates > 1 {
-            select_from_candidates(&response, tr)?
-        } else {
-            let parsed = parse_llm_response(&response)?;
-            (parsed.command, parsed.danger, parsed.explanation)
+            if cli.verbose {
+                eprintln!(
+                    "[verbose] system prompt length: {} chars",
+                    system_prompt.len()
+                );
+                eprintln!("[verbose] user prompt: {}", user_prompt);
+            }
+
+            let spinner_msg = if skip_cache {
+                tr.regenerating
+            } else {
+                tr.thinking
+            };
+            let response = if cli.pipe {
+                backend.chat(&system_prompt, &user_prompt).await?
+            } else {
+                let spinner = ui::create_spinner(spinner_msg);
+                let r = backend.chat(&system_prompt, &user_prompt).await;
+                spinner.finish_and_clear();
+                r?
+            };
+
+            if cli.verbose {
+                eprintln!("[verbose] response: {}", response);
+            }
+
+            // Multi-candidate selection or single-command parsing
+            if candidates > 1 {
+                let Some(chosen) = select_from_candidates(&response, tr)? else {
+                    ui::print_info(tr.cancelled);
+                    if cli.eval {
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                };
+                (chosen.command, chosen.danger, chosen.explanation)
+            } else {
+                let parsed = parse_llm_response(&response)?;
+                (parsed.command, parsed.danger, parsed.explanation)
+            }
         };
 
         // Injection detection
@@ -473,9 +449,9 @@ async fn run() -> Result<()> {
             lang: lang.code(),
             auto_confirm: cfg.auto_confirm_safe,
         };
-        let regenerate =
+        let outcome =
             handle_command_with_autofix(&command, final_danger, &ec, explanation_ref).await?;
-        if regenerate {
+        if matches!(outcome, CommandOutcome::Regenerate) {
             if let Some(ref c) = cache {
                 let _ = c.delete(&query, &ctx.os, &ctx.shell);
             }
@@ -483,23 +459,27 @@ async fn run() -> Result<()> {
             continue 'main_loop;
         }
 
-        // Record execution in history and cache only successful commands
-        if let Some(ref c) = cache {
-            if let Ok(last) = executor::load_last_exec() {
-                let _ = c.record_execution(
-                    &query,
-                    &last.command,
-                    last.exit_code,
-                    final_danger.as_str(),
-                );
+        // Record only an execution that happened for this request.
+        if let CommandOutcome::Executed {
+            command: executed,
+            exit_code,
+        } = outcome
+        {
+            if let Some(ref c) = cache {
+                let risk = final_danger.max(danger::detect_danger_regex(&executed));
+                let _ = c.record_execution(&query, &executed, exit_code, risk.as_str());
                 // Only cache commands that were successfully executed
                 // and are not no-op (sanity check)
-                if last.exit_code == 0 && !is_noop_command(&command) {
+                if !from_cache
+                    && exit_code == 0
+                    && executed == command
+                    && !is_noop_command(&executed)
+                {
                     let _ = c.put(
                         &query,
                         &ctx.os,
                         &ctx.shell,
-                        &command,
+                        &executed,
                         final_danger.as_str(),
                         &explanation,
                     );
@@ -527,7 +507,7 @@ async fn handle_eval_mode(
     tr: &i18n::T,
     explanation: Option<&str>,
 ) -> Result<bool> {
-    let choice = executor::prompt_user(command, danger, auto_confirm, tr, explanation)?;
+    let choice = executor::prompt_translation(command, danger, auto_confirm, tr, explanation)?;
     let final_cmd = match choice {
         UserChoice::Execute => command.to_string(),
         UserChoice::Edit(edited) => {
@@ -566,65 +546,66 @@ struct ExecContext<'a> {
     auto_confirm: bool,
 }
 
-/// Returns Ok(true) if the user requested regeneration, Ok(false) otherwise.
+#[derive(Debug, PartialEq, Eq)]
+enum CommandOutcome {
+    Executed { command: String, exit_code: i32 },
+    Cancelled,
+    Regenerate,
+}
+
 async fn handle_command_with_autofix(
     command: &str,
     danger: DangerLevel,
     ec: &ExecContext<'_>,
     explanation: Option<&str>,
-) -> Result<bool> {
+) -> Result<CommandOutcome> {
     let tr = ec.tr;
     let auto_confirm = ec.auto_confirm;
-    let choice = executor::prompt_user(command, danger, auto_confirm, tr, explanation)?;
-    let exec_result = match choice {
-        UserChoice::Execute => Some(executor::execute_command_with_shell(
-            command,
-            &ec.ctx.shell,
-            tr,
-        )?),
-        UserChoice::Edit(ref edited) => {
+    let choice = executor::prompt_translation(command, danger, auto_confirm, tr, explanation)?;
+    let (executed_command, exit_code, stderr) = match choice {
+        UserChoice::Execute => {
+            let (exit_code, _, stderr) =
+                executor::execute_command_with_shell(command, &ec.ctx.shell, tr)?;
+            (command.to_string(), exit_code, stderr)
+        }
+        UserChoice::Edit(edited) => {
             // Re-check edited command for injection and danger
-            if let Some(reason) = danger::detect_injection(edited) {
+            if let Some(reason) = danger::detect_injection(&edited) {
                 ui::print_danger(tr);
                 ui::print_info(reason.message(tr));
                 anyhow::bail!("Edited command blocked: {}", reason.message(tr));
             }
-            Some(executor::execute_command_with_shell(
-                edited,
-                &ec.ctx.shell,
-                tr,
-            )?)
+            let (exit_code, _, stderr) =
+                executor::execute_command_with_shell(&edited, &ec.ctx.shell, tr)?;
+            (edited, exit_code, stderr)
         }
         UserChoice::Cancel => {
             ui::print_info(tr.cancelled);
-            return Ok(false);
+            return Ok(CommandOutcome::Cancelled);
         }
         UserChoice::Regenerate => {
-            return Ok(true);
+            return Ok(CommandOutcome::Regenerate);
         }
     };
 
     // Auto-fix if command failed
-    if let Some((exit_code, _stdout, stderr)) = exec_result {
-        if exit_code != 0 {
-            let executed_cmd = match &choice {
-                UserChoice::Edit(edited) => edited.as_str(),
-                _ => command,
-            };
-            fix::try_auto_fix(
-                executed_cmd,
-                exit_code,
-                &stderr,
-                tr,
-                ec.backend,
-                ec.ctx,
-                ec.lang,
-            )
-            .await?;
-        }
+    if exit_code != 0 {
+        fix::try_auto_fix(
+            &executed_command,
+            exit_code,
+            &stderr,
+            tr,
+            ec.backend,
+            ec.ctx,
+            ec.lang,
+        )
+        .await?;
     }
 
-    Ok(false)
+    Ok(CommandOutcome::Executed {
+        command: executed_command,
+        exit_code,
+    })
 }
 
 /// Result of parsing an LLM translate response
@@ -721,18 +702,13 @@ fn extract_json_array(text: &str) -> Option<&str> {
 }
 
 /// Present candidates to user via dialoguer::Select and return chosen command
-fn select_from_candidates(response: &str, tr: &i18n::T) -> Result<(String, DangerLevel, String)> {
-    let candidates = parse_multi_candidate_response(response)?;
-
+fn select_from_candidates(response: &str, tr: &i18n::T) -> Result<Option<Candidate>> {
+    let mut candidates = parse_multi_candidate_response(response)?;
     if candidates.len() == 1 {
-        return Ok((
-            candidates[0].command.clone(),
-            candidates[0].danger,
-            candidates[0].explanation.clone(),
-        ));
+        return Ok(candidates.pop());
     }
 
-    let items: Vec<String> = candidates
+    let mut items: Vec<String> = candidates
         .iter()
         .enumerate()
         .map(|(i, c)| {
@@ -745,18 +721,14 @@ fn select_from_candidates(response: &str, tr: &i18n::T) -> Result<(String, Dange
         .collect();
 
     println!();
+    items.push(tr.cancel.to_owned());
     let selection = dialoguer::Select::new()
         .with_prompt(tr.select_command)
         .items(&items)
         .default(0)
         .interact()?;
 
-    let chosen = &candidates[selection];
-    Ok((
-        chosen.command.clone(),
-        chosen.danger,
-        chosen.explanation.clone(),
-    ))
+    Ok(candidates.into_iter().nth(selection))
 }
 
 /// Handle command in chat mode (non-fatal, continues the loop)

@@ -8,6 +8,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 
 ---
 
+## [0.3.5] - 2026-12-22
+
+### Improved / 优化
+
+- Confirmation defaults to Cancel. Edited commands are checked again and require explicit confirmation.
+- 确认菜单默认选中取消。编辑命令后会重新检查风险，并要求再次确认。
+- Setup hides API keys, restricts Unix config permissions to the owner and disables automatic execution by default for new configurations.
+- 配置向导隐藏密钥输入，Unix 配置文件仅限所有者读写，新配置默认关闭自动执行。
+
+### Fixed / 修复
+
+- Multi-candidate requests bypass single-result cache entries and offer cancellation. Cancelling a translation no longer records an earlier execution.
+- 多候选请求跳过单条缓存，支持直接取消。取消翻译后不会误记上次执行结果。
+- Shell integrations pass pipe requests through directly. Missing input and conflicting flags produce actionable errors.
+- Shell 集成直接转发管道请求，缺少输入或参数冲突时给出明确提示。
+- Releases include SHA-256 checksums for all six packages. Updates check architecture, bound download sizes and stage verified binaries before replacement.
+- 发布包附带全部六个文件的 SHA-256 校验清单。更新时严格匹配架构、限制下载大小，并在替换前暂存已验证的程序。
+
 ## [0.3.4] - 2026-04-11
 
 ### Improved / 优化

@@ -32,66 +32,81 @@ pub fn prompt_user(
     tr: &i18n::T,
     explanation: Option<&str>,
 ) -> Result<UserChoice> {
-    // Show danger warnings
-    match danger {
-        DangerLevel::Dangerous => ui::print_danger(tr),
-        DangerLevel::Warning => ui::print_warning(tr),
-        DangerLevel::Safe => {}
-    }
+    prompt_menu(command, danger, auto_confirm, tr, explanation, false)
+}
 
-    ui::print_command(command);
-    println!();
+pub fn prompt_translation(
+    command: &str,
+    danger: DangerLevel,
+    auto_confirm: bool,
+    tr: &i18n::T,
+    explanation: Option<&str>,
+) -> Result<UserChoice> {
+    prompt_menu(command, danger, auto_confirm, tr, explanation, true)
+}
 
-    // Show explanation if provided
-    if let Some(expl) = explanation {
-        if !expl.is_empty() {
-            ui::print_explanation(tr, expl);
+fn prompt_menu(
+    original: &str,
+    initial: DangerLevel,
+    auto_confirm: bool,
+    tr: &i18n::T,
+    explanation: Option<&str>,
+    allow_regenerate: bool,
+) -> Result<UserChoice> {
+    let mut command = original.to_owned();
+    let mut edited = false;
+    loop {
+        if let Some(reason) = crate::danger::detect_injection(&command) {
+            anyhow::bail!("{}", reason.message(tr));
         }
-    }
-
-    // Auto-confirm only for a conservative local read-only whitelist.
-    if should_auto_confirm(command, danger, auto_confirm) {
-        return Ok(UserChoice::Execute);
-    }
-
-    // Dangerous commands: always require explicit confirmation, cannot be skipped
-    if danger == DangerLevel::Dangerous {
-        let items = vec![tr.yes_execute, tr.no_cancel, tr.edit_command, tr.regenerate];
-        let selection = Select::new()
-            .with_prompt(tr.confirm_dangerous.red().bold().to_string())
-            .items(&items)
-            .default(1) // Default to cancel
-            .interact()?;
-
-        return match selection {
-            0 => Ok(UserChoice::Execute),
-            2 => {
-                let edited: String = Input::new()
-                    .with_prompt(tr.edit_prompt)
-                    .with_initial_text(command)
-                    .interact_text()?;
-                Ok(UserChoice::Edit(edited))
+        let danger = initial.max(crate::danger::detect_danger_regex(&command));
+        match danger {
+            DangerLevel::Dangerous => ui::print_danger(tr),
+            DangerLevel::Warning => ui::print_warning(tr),
+            DangerLevel::Safe => {}
+        }
+        ui::print_command(&command);
+        if !edited {
+            if let Some(text) = explanation.filter(|text| !text.is_empty()) {
+                ui::print_explanation(tr, text);
             }
-            3 => Ok(UserChoice::Regenerate),
-            _ => Ok(UserChoice::Cancel),
-        };
-    }
-
-    // Normal prompt for safe/warning
-    let items = vec![tr.execute, tr.cancel, tr.edit, tr.regenerate_short];
-    let selection = Select::new().items(&items).default(0).interact()?;
-
-    match selection {
-        0 => Ok(UserChoice::Execute),
-        2 => {
-            let edited: String = Input::new()
-                .with_prompt(tr.edit_prompt)
-                .with_initial_text(command)
-                .interact_text()?;
-            Ok(UserChoice::Edit(edited))
+            if should_auto_confirm(&command, danger, auto_confirm) {
+                return Ok(UserChoice::Execute);
+            }
         }
-        3 => Ok(UserChoice::Regenerate),
-        _ => Ok(UserChoice::Cancel),
+
+        let dangerous = danger == DangerLevel::Dangerous;
+        let mut items = if dangerous {
+            vec![tr.yes_execute, tr.no_cancel, tr.edit_command]
+        } else {
+            vec![tr.execute, tr.cancel, tr.edit]
+        };
+        if allow_regenerate {
+            items.push(tr.regenerate);
+        }
+        let prompt = if dangerous {
+            format!("{}  {}", tr.confirm_dangerous.red().bold(), tr.menu_hint)
+        } else {
+            tr.menu_hint.to_owned()
+        };
+        let menu = Select::new().items(&items).default(1).with_prompt(prompt);
+        match menu.interact()? {
+            0 if edited => return Ok(UserChoice::Edit(command)),
+            0 => return Ok(UserChoice::Execute),
+            2 => {
+                let next: String = Input::new()
+                    .with_prompt(tr.edit_prompt)
+                    .with_initial_text(&command)
+                    .interact_text()?;
+                if next.trim().is_empty() {
+                    return Ok(UserChoice::Cancel);
+                }
+                command = next;
+                edited = true;
+            }
+            3 => return Ok(UserChoice::Regenerate),
+            _ => return Ok(UserChoice::Cancel),
+        }
     }
 }
 
@@ -146,51 +161,27 @@ fn should_auto_confirm(command: &str, danger: DangerLevel, auto_confirm: bool) -
 }
 
 fn is_auto_confirm_whitelisted(command: &str) -> bool {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
+    // Require literal arguments. Complex syntax always goes through the menu.
+    if !command
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" ._/-".contains(&b))
+    {
         return false;
     }
-
-    if contains_risky_shell_constructs(trimmed) {
-        return false;
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    let first = lower.split_whitespace().next().unwrap_or("");
-
-    match first {
-        "ls" | "dir" | "pwd" | "whoami" | "df" | "du" | "ps" | "cat" | "type" => true,
-        "git" => matches_git_read_only(trimmed),
-        "docker" => matches_docker_read_only(trimmed),
-        "echo" => matches_echo_read_only(trimmed),
+    let mut words = command.split_ascii_whitespace();
+    match words.next() {
+        Some("ls" | "dir" | "pwd" | "whoami" | "df" | "du" | "ps" | "cat" | "type" | "echo") => {
+            true
+        }
+        Some("git") => {
+            matches!(
+                words.next(),
+                Some("status" | "log" | "diff" | "show" | "branch")
+            ) && words.next().is_none()
+        }
+        Some("docker") => matches!(words.next(), Some("ps" | "images" | "inspect" | "logs")),
         _ => false,
     }
-}
-
-fn contains_risky_shell_constructs(command: &str) -> bool {
-    ['|', '>', '<', ';', '&']
-        .iter()
-        .any(|ch| command.contains(*ch))
-}
-
-fn matches_git_read_only(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    matches!(
-        lower.split_whitespace().nth(1),
-        Some("status" | "log" | "diff" | "show" | "branch")
-    )
-}
-
-fn matches_docker_read_only(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    matches!(
-        lower.split_whitespace().nth(1),
-        Some("ps" | "images" | "inspect" | "logs")
-    )
-}
-
-fn matches_echo_read_only(command: &str) -> bool {
-    !command.contains('$') && !command.contains('%')
 }
 
 fn save_last_exec(command: &str, exit_code: i32, stdout: &str, stderr: &str) -> Result<()> {

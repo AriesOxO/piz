@@ -29,7 +29,7 @@
 ```
 $ piz 查看磁盘使用情况
   ➜ df -h
-  [Y] 执行  [n] 取消  [e] 编辑  [r] 重新生成
+  执行  > 取消  编辑  重新生成
 ```
 
 ## 核心功能
@@ -42,7 +42,7 @@ $ piz 查看磁盘使用情况
 - **命令纠错** — `piz fix` 自动诊断并修复失败命令，支持自动重试（最多 3 次）
 - **交互式对话** — `piz chat` 多轮对话模式，支持 `/help`、`/clear`、`/history` 命令和历史持久化
 - **多候选命令** — `-n` 参数生成多个命令方案，自主选择最优方案
-- **重新生成** — 对结果不满意？按 `[r]` 跳过缓存重新请求 LLM，无需手动清缓存
+- **重新生成** — 对结果不满意？使用 ↑↓ 选择“重新生成”，回车确认， 跳过缓存重新请求 LLM，无需手动清缓存
 - **本地缓存** — SQLite 缓存 + TTL 过期 + LRU 淘汰 + 模型隔离（切换模型自动失效旧缓存），重复查询秒返回
 - **命令校验** — 自动清洗 LLM 输出的前导垃圾字符，拦截空命令和 no-op，提升中小模型兼容性
 - **执行历史** — `piz history` 查看和搜索所有执行过的命令
@@ -86,19 +86,19 @@ cargo install piz
 
 **手动下载：**
 
-前往 [Releases](https://github.com/AriesOxO/piz/releases) 下载二进制文件、`.msi`（Windows）或 `.deb`（Debian/Ubuntu）。
+前往 [Releases](https://github.com/AriesOxO/piz/releases) 下载二进制文件或 `.msi`（Windows）。
 
 | 平台 | 下载格式 |
 |------|---------|
 | Windows x86_64 | `.msi` `.zip` |
 | macOS x86_64 | `.tar.gz` |
 | macOS ARM64 (Apple Silicon) | `.tar.gz` |
-| Linux x86_64 | `.tar.gz` `.deb` |
+| Linux x86_64 | `.tar.gz` |
 | Linux ARM64 | `.tar.gz` |
 
 ### 配置
 
-首次运行任何命令，会自动进入交互式配置向导：
+首次交互式翻译会启动配置向导。使用 `--pipe` 前请先运行 `piz config --init`。
 
 ```
 $ piz 列出文件
@@ -116,9 +116,9 @@ $ piz 列出文件
     智谱GLM / 百度千帆 / 阿里DashScope / Mistral / Together
     Minimax / 字节BytePlus / 自定义URL
 ? API 地址：https://api.siliconflow.cn
-? API 密钥：sk-xxxxx
+? API 密钥：（输入隐藏）
 ? 模型名称：Qwen/Qwen3-8B
-? 安全命令是否自动执行（不弹出确认）？是
+? 自动执行白名单内的只读命令？否
 
   ✔ 配置已保存
 ```
@@ -184,7 +184,7 @@ $ piz chat
 
 > 列出所有运行中的 docker 容器
   ➜ docker ps
-  [Y] 执行  [n] 取消  [e] 编辑
+  执行  > 取消  编辑
 
 > 只显示名称
   ➜ docker ps --format '{{.Names}}'
@@ -258,7 +258,7 @@ pc                          # 等同于：piz chat
 ```bash
 # 仅输出命令，无 UI —— 适合脚本集成
 piz --pipe 查看所有 rust 文件   # → find . -name "*.rs"
-eval $(echo "列出文件" | piz --pipe)  # 直接执行
+echo "列出文件" | piz --pipe  # 只输出命令，执行前请检查
 ```
 
 ### 配置管理
@@ -290,12 +290,7 @@ piz --version                     # 查看版本
 piz update                  # 交互式：检查最新版本并升级
 ```
 
-`piz update` 检查 GitHub Releases 获取最新版本。如果有新版本，可选择两种升级方式：
-
-1. **覆盖安装** — 直接替换当前二进制文件
-2. **卸载后重装** — 先删除旧版本，再安装新版本
-
-两种方式均支持失败自动回滚。
+`piz update` 从 GitHub Releases 查找匹配系统和架构的安装包。确认后，程序会下载并核对 SHA-256，校验通过后才替换当前程序。
 
 ### 自动更新检查
 
@@ -373,7 +368,7 @@ irm https://raw.githubusercontent.com/AriesOxO/piz/main/install.ps1 | iex
 default_backend = "openai"
 cache_ttl_hours = 48           # 缓存有效期（2天）
 cache_max_entries = 1000       # 最大缓存条目数（LRU 淘汰）
-auto_confirm_safe = true       # 安全命令自动执行
+auto_confirm_safe = false      # 启用后仅自动执行白名单内的只读命令
 language = "zh"                # 界面语言：zh / en
 chat_history_size = 20         # 对话历史最大消息数
 

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 const GITHUB_API_LATEST: &str = "https://api.github.com/repos/AriesOxO/piz/releases/latest";
 const CHECK_INTERVAL_SECS: u64 = 86400; // 24 hours
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
 
 /// Minimal GitHub release info
 #[derive(Debug, Deserialize)]
@@ -83,6 +84,10 @@ fn is_newer(remote: &str, local: &str) -> bool {
     }
 }
 
+fn update_check_is_throttled(now: u64, last_check: u64) -> bool {
+    now >= last_check && now - last_check < CHECK_INTERVAL_SECS
+}
+
 /// Background update check — prints a hint if new version is available.
 /// Called on normal piz usage, at most once per 24 hours.
 pub async fn check_update_hint() {
@@ -90,7 +95,7 @@ pub async fn check_update_hint() {
     let now = now_epoch();
 
     // Throttle: check at most once per CHECK_INTERVAL_SECS
-    if now - state.last_check < CHECK_INTERVAL_SECS {
+    if update_check_is_throttled(now, state.last_check) {
         // Even if throttled, show hint if we already know about a newer version
         if !state.latest_version.is_empty() && is_newer(&state.latest_version, current_version()) {
             print_update_hint(&state.latest_version);
@@ -149,7 +154,7 @@ fn print_update_hint(latest: &str) {
     );
 }
 
-/// Interactive update command: fetch latest release, let user choose upgrade method, execute.
+/// Interactive update command: fetch latest release, confirm, verify and install.
 pub async fn run_update(tr: &crate::i18n::T) -> Result<()> {
     println!(
         "{} {}",
@@ -205,42 +210,21 @@ pub async fn run_update(tr: &crate::i18n::T) -> Result<()> {
         install_dir.display().to_string().dimmed()
     );
 
-    // Let user choose upgrade method
     let is_zh = tr.cached.contains("缓存");
-    let items = if is_zh {
-        vec![
-            "覆盖安装（直接替换当前二进制文件）",
-            "卸载后重装（先删除旧版本，再安装新版本）",
-            "取消",
-        ]
-    } else {
-        vec![
-            "Overwrite install (replace current binary in-place)",
-            "Uninstall then reinstall (remove old, then install new)",
-            "Cancel",
-        ]
-    };
-
     let prompt = if is_zh {
-        "选择升级方式"
+        "校验下载包并替换当前程序？"
     } else {
-        "Select upgrade method"
+        "Verify the download and replace the current executable?"
     };
-
-    let selection = dialoguer::Select::new()
+    if !dialoguer::Confirm::new()
         .with_prompt(prompt)
-        .items(&items)
-        .default(0)
-        .interact()?;
-
-    match selection {
-        0 => do_overwrite_install(&asset, &checksum_asset, &current_exe, is_zh).await?,
-        1 => do_uninstall_reinstall(&asset, &checksum_asset, &current_exe, is_zh).await?,
-        _ => {
-            println!("{}", if is_zh { "已取消。" } else { "Cancelled." });
-            return Ok(());
-        }
+        .default(false)
+        .interact()?
+    {
+        println!("{}", tr.cancelled);
+        return Ok(());
     }
+    do_overwrite_install(&asset, &checksum_asset, &current_exe, is_zh).await?;
 
     // Clear the update state
     save_state(&UpdateState {
@@ -302,14 +286,6 @@ fn find_platform_asset(assets: &[ReleaseAsset]) -> Result<ReleaseAsset> {
             && name.contains(arch_pattern)
             && name.ends_with(ext)
         {
-            return Ok(asset.clone());
-        }
-    }
-
-    // Fallback: try less strict matching (os + ext only)
-    for asset in assets {
-        let name = asset.name.to_lowercase();
-        if os_patterns.iter().any(|p| name.contains(p)) && name.ends_with(ext) {
             return Ok(asset.clone());
         }
     }
@@ -387,9 +363,8 @@ async fn download_to_temp(url: &str, is_zh: bool) -> Result<std::path::PathBuf> 
     } else {
         "Downloading..."
     };
-    let spinner = crate::ui::create_spinner(msg);
-
     let client = build_proxy_client(300)?;
+    let spinner = crate::ui::create_spinner(msg);
     let download_urls = get_download_urls(url);
 
     let mut last_err = None;
@@ -433,52 +408,131 @@ async fn download_to_temp(url: &str, is_zh: bool) -> Result<std::path::PathBuf> 
         spinner.finish_and_clear();
         anyhow::bail!("Download returned status {}", resp.status());
     }
+    if resp
+        .content_length()
+        .is_some_and(|length| length > MAX_UPDATE_DOWNLOAD_BYTES)
+    {
+        spinner.finish_and_clear();
+        anyhow::bail!("Update archive exceeds the 100 MiB download limit");
+    }
 
-    let bytes = resp.bytes().await.context("Failed to read download")?;
-    spinner.finish_and_clear();
-
-    let tmp_dir = std::env::temp_dir().join("piz-update");
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let tmp_file = tmp_dir.join(if url.ends_with(".zip") {
+    let tmp_dir = match create_update_temp_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            spinner.finish_and_clear();
+            return Err(error);
+        }
+    };
+    let tmp_file = tmp_dir.join(if url.split('?').next().unwrap_or(url).ends_with(".zip") {
         "piz-update.zip"
     } else {
         "piz-update.tar.gz"
     });
-    std::fs::write(&tmp_file, &bytes).context("Failed to write temp file")?;
+    let mut file = match std::fs::File::create(&tmp_file) {
+        Ok(file) => file,
+        Err(error) => {
+            spinner.finish_and_clear();
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(error).context("Failed to create temporary archive file");
+        }
+    };
+
+    use std::io::Write;
+    let mut response = resp;
+    let mut downloaded = 0u64;
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(error) => {
+                spinner.finish_and_clear();
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(error).context("Failed to read update archive");
+            }
+        };
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_UPDATE_DOWNLOAD_BYTES {
+            spinner.finish_and_clear();
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            anyhow::bail!("Update archive exceeds the 100 MiB download limit");
+        }
+        if let Err(error) = file.write_all(&chunk) {
+            spinner.finish_and_clear();
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return Err(error).context("Failed to write temporary archive");
+        }
+    }
+    if let Err(error) = file.sync_all() {
+        spinner.finish_and_clear();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Err(error).context("Failed to flush temporary archive");
+    }
+    spinner.finish_and_clear();
 
     println!(
         "  {} {:.1} MB",
         if is_zh { "已下载:" } else { "Downloaded:" },
-        bytes.len() as f64 / 1_048_576.0
+        downloaded as f64 / 1_048_576.0
     );
 
     Ok(tmp_file)
 }
 
-async fn download_text(url: &str) -> Result<String> {
-    let client = build_proxy_client(60)?;
-    let download_urls = get_download_urls(url);
-    let mut last_err = None;
+fn create_update_temp_dir() -> Result<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-    for download_url in &download_urls {
-        match client
-            .get(download_url)
-            .header("User-Agent", format!("piz/{}", current_version()))
-            .send()
-            .await
+    let base = std::env::temp_dir();
+    for _ in 0..100 {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = base.join(format!(
+            "piz-update-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            id
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
         {
-            Ok(resp) if resp.status().is_success() => {
-                return resp
-                    .text()
-                    .await
-                    .context("Failed to read checksum response");
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).context("Failed to create unique update temp directory")
             }
-            Ok(resp) => last_err = Some(anyhow::anyhow!("HTTP {}", resp.status())),
-            Err(e) => last_err = Some(e.into()),
         }
     }
+    anyhow::bail!("Unable to allocate a unique update temp directory")
+}
 
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Checksum download failed")))
+async fn download_text(url: &str) -> Result<String> {
+    const MAX_CHECKSUM_FILE_BYTES: usize = 1024 * 1024;
+    // Fetch checksums directly from the release, independently of archive mirrors.
+    let mut response = build_proxy_client(60)?
+        .get(url)
+        .header("User-Agent", format!("piz/{}", current_version()))
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("Failed to read checksum response")?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_CHECKSUM_FILE_BYTES {
+            anyhow::bail!("Checksum response exceeds the 1 MiB limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).context("Checksum response is not valid UTF-8")
 }
 
 fn parse_checksums(text: &str) -> HashMap<String, String> {
@@ -509,10 +563,21 @@ fn parse_checksums(text: &str) -> HashMap<String, String> {
 }
 
 fn compute_sha256(path: &std::path::Path) -> Result<String> {
-    let bytes = std::fs::read(path)
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
         .with_context(|| format!("Failed to read downloaded file: {}", path.display()))?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .context("Failed to read downloaded file")?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -522,24 +587,32 @@ async fn download_verified_asset(
     is_zh: bool,
 ) -> Result<std::path::PathBuf> {
     let archive = download_to_temp(&asset.browser_download_url, is_zh).await?;
-    let checksum_text = download_text(&checksum_asset.browser_download_url).await?;
-    let checksums = parse_checksums(&checksum_text);
-    let expected = checksums.get(&asset.name).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Checksum file does not contain an entry for asset '{}'",
-            asset.name
-        )
-    })?;
-    let actual = compute_sha256(&archive)?;
+    let verification = async {
+        let checksum_text = download_text(&checksum_asset.browser_download_url).await?;
+        let checksums = parse_checksums(&checksum_text);
+        let expected = checksums.get(&asset.name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Checksum file does not contain an entry for asset '{}'",
+                asset.name
+            )
+        })?;
+        let actual = compute_sha256(&archive)?;
 
-    if &actual != expected {
+        if &actual != expected {
+            anyhow::bail!(
+                "Checksum mismatch for '{}'. Expected {}, got {}",
+                asset.name,
+                expected,
+                actual
+            );
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = verification {
         cleanup_temp(&archive);
-        anyhow::bail!(
-            "Checksum mismatch for '{}'. Expected {}, got {}",
-            asset.name,
-            expected,
-            actual
-        );
+        return Err(error);
     }
 
     println!(
@@ -556,22 +629,23 @@ async fn download_verified_asset(
 }
 
 fn extract_binary(archive_path: &std::path::Path) -> Result<std::path::PathBuf> {
-    let tmp_dir = archive_path.parent().unwrap().join("extracted");
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir)?;
+    let tmp_dir = archive_path
+        .parent()
+        .context("Archive has no parent directory")?
+        .join("extracted");
+    std::fs::create_dir(&tmp_dir)?;
 
-    let archive_str = archive_path.to_string_lossy();
-
-    if archive_str.ends_with(".zip") {
+    if archive_path.extension().is_some_and(|ext| ext == "zip") {
         // Use system command for zip extraction
+        let archive_literal = archive_path.to_string_lossy().replace('\'', "''");
+        let destination_literal = tmp_dir.to_string_lossy().replace('\'', "''");
         let status = std::process::Command::new("powershell")
             .args([
                 "-NoProfile",
                 "-Command",
                 &format!(
-                    "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                    archive_path.display(),
-                    tmp_dir.display()
+                    "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                    archive_literal, destination_literal
                 ),
             ])
             .status()
@@ -631,105 +705,127 @@ async fn do_overwrite_install(
     is_zh: bool,
 ) -> Result<()> {
     let archive = download_verified_asset(asset, checksum_asset, is_zh).await?;
-    let new_binary = extract_binary(&archive)?;
-
-    println!(
-        "  {}",
-        if is_zh {
-            "正在覆盖安装..."
-        } else {
-            "Overwriting binary..."
-        }
-    );
-
-    replace_binary(&new_binary, current_exe)?;
+    let result = (|| -> Result<()> {
+        let new_binary = extract_binary(&archive)?;
+        println!(
+            "  {}",
+            if is_zh {
+                "正在覆盖安装..."
+            } else {
+                "Overwriting binary..."
+            }
+        );
+        replace_binary(&new_binary, current_exe)
+    })();
     cleanup_temp(&archive);
-    Ok(())
+    result
 }
 
-async fn do_uninstall_reinstall(
-    asset: &ReleaseAsset,
-    checksum_asset: &ReleaseAsset,
-    current_exe: &std::path::Path,
-    is_zh: bool,
-) -> Result<()> {
-    let archive = download_verified_asset(asset, checksum_asset, is_zh).await?;
-    let new_binary = extract_binary(&archive)?;
+fn unique_sibling_path(target: &std::path::Path, purpose: &str) -> Result<std::path::PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-    println!(
-        "  {}",
-        if is_zh {
-            "正在卸载旧版本..."
-        } else {
-            "Removing old version..."
+    let parent = target
+        .parent()
+        .context("Target executable has no parent directory")?;
+    let name = target
+        .file_name()
+        .context("Target executable has no file name")?
+        .to_string_lossy();
+    let stamp = now_epoch();
+
+    for _ in 0..100 {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{}.{}-{}-{}-{}",
+            name,
+            purpose,
+            std::process::id(),
+            stamp,
+            id
+        ));
+        if !candidate.exists() {
+            return Ok(candidate);
         }
-    );
-
-    // On Windows, we can't delete a running exe, so we rename it first
-    let backup = current_exe.with_extension("old");
-    if backup.exists() {
-        let _ = std::fs::remove_file(&backup);
     }
 
-    // Rename current → .old
-    std::fs::rename(current_exe, &backup)
-        .context("Failed to rename current binary (try running as administrator)")?;
-
-    println!(
-        "  {}",
-        if is_zh {
-            "正在安装新版本..."
-        } else {
-            "Installing new version..."
-        }
-    );
-
-    // Copy new binary to original location
-    if let Err(e) = std::fs::copy(&new_binary, current_exe) {
-        // Rollback: restore the old binary
-        let _ = std::fs::rename(&backup, current_exe);
-        return Err(e).context("Failed to install new binary");
-    }
-
-    // Set executable permission on Unix
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(current_exe, std::fs::Permissions::from_mode(0o755));
-    }
-
-    // Clean up old binary
-    let _ = std::fs::remove_file(&backup);
-    cleanup_temp(&archive);
-    Ok(())
+    anyhow::bail!("Unable to allocate a temporary path beside the executable")
 }
 
 fn replace_binary(new_binary: &std::path::Path, target: &std::path::Path) -> Result<()> {
-    if cfg!(target_os = "windows") {
-        // On Windows, rename running exe to .old, then copy new one
-        let backup = target.with_extension("old");
-        if backup.exists() {
-            let _ = std::fs::remove_file(&backup);
-        }
-        std::fs::rename(target, &backup)
-            .context("Failed to rename current binary (try running as administrator)")?;
+    use std::fs::OpenOptions;
+    use std::io;
 
-        if let Err(e) = std::fs::copy(new_binary, target) {
-            // Rollback
-            let _ = std::fs::rename(&backup, target);
-            return Err(e).context("Failed to copy new binary");
+    let (staged_path, mut staged_file) = {
+        let mut created = None;
+        for _ in 0..100 {
+            let candidate = unique_sibling_path(target, "new")?;
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error).context("Failed to create staged executable"),
+            }
         }
-        let _ = std::fs::remove_file(&backup);
-    } else {
-        std::fs::copy(new_binary, target).context("Failed to replace binary")?;
-        // Set executable permission
+        created.context("Unable to create a unique staged executable")?
+    };
+
+    let stage_result = (|| -> Result<()> {
+        let mut source = std::fs::File::open(new_binary).with_context(|| {
+            format!(
+                "Failed to open downloaded executable {}",
+                new_binary.display()
+            )
+        })?;
+        io::copy(&mut source, &mut staged_file).context("Failed to stage downloaded executable")?;
+        staged_file
+            .sync_all()
+            .context("Failed to flush staged executable")?;
+        drop(staged_file);
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o755));
+            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755))
+                .context("Failed to set executable permissions")?;
         }
+
+        if cfg!(target_os = "windows") {
+            let backup = unique_sibling_path(target, "backup")?;
+            std::fs::rename(target, &backup).context(
+                "Failed to move current executable aside (try running as administrator)",
+            )?;
+            if let Err(error) = std::fs::rename(&staged_path, target) {
+                let rollback = std::fs::rename(&backup, target);
+                if let Err(rollback_error) = rollback {
+                    anyhow::bail!("Failed to install update: {error}. Rollback also failed: {rollback_error}. Previous executable is at {}", backup.display());
+                }
+                return Err(error).context("Failed to install staged executable");
+            }
+            if let Err(error) = std::fs::remove_file(&backup) {
+                eprintln!(
+                    "[warn] Updated successfully but could not remove backup {}: {}",
+                    backup.display(),
+                    error
+                );
+            }
+        } else {
+            std::fs::rename(&staged_path, target)
+                .context("Failed to atomically replace executable")?;
+        }
+        Ok(())
+    })();
+
+    if stage_result.is_err() {
+        let _ = std::fs::remove_file(&staged_path);
     }
-    Ok(())
+    stage_result
 }
 
 fn cleanup_temp(archive: &std::path::Path) {

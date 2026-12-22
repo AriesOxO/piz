@@ -26,7 +26,7 @@ pub struct Cli {
     #[arg(long)]
     pub verbose: bool,
 
-    /// Pipe mode: output only the command, no UI
+    /// Pipe mode: print one generated command to stdout without executing it
     #[arg(long)]
     pub pipe: bool,
 
@@ -34,7 +34,7 @@ pub struct Cli {
     #[arg(long)]
     pub eval: bool,
 
-    /// Number of candidate commands to generate (1-5)
+    /// Number of candidate commands to generate (1-5, interactive mode only)
     #[arg(short = 'n', long, default_value = "1")]
     pub candidates: u8,
 
@@ -92,6 +92,24 @@ pub enum Commands {
 }
 
 impl Cli {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(1..=5).contains(&self.candidates) {
+            return Err("候选数量必须在 1 到 5 之间 / Candidate count must be between 1 and 5");
+        }
+        if self.pipe && (self.command.is_some() || self.explain.is_some()) {
+            return Err("--pipe 仅用于生成命令 / Use --pipe with a translation query only");
+        }
+        if self.pipe && self.eval {
+            return Err(
+                "--pipe 与 --eval 不能同时使用 / --pipe and --eval cannot be used together",
+            );
+        }
+        if self.pipe && self.candidates > 1 {
+            return Err("--pipe 一次只能输出一个候选命令 / --pipe can only output one command");
+        }
+        Ok(())
+    }
+
     pub fn generate_completions(shell: clap_complete::Shell) {
         clap_complete::generate(shell, &mut Self::command(), "piz", &mut std::io::stdout());
     }

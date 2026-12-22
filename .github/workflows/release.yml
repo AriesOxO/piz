@@ -99,7 +99,7 @@ jobs:
             piz-${{ matrix.name }}.tar.gz
             piz-${{ matrix.name }}.zip
             piz-${{ matrix.name }}.msi
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   release:
     name: Create Release
@@ -111,8 +111,11 @@ jobs:
         with:
           merge-multiple: true
 
-      - name: List artifacts for upload
-        run: ls -lh piz-* 2>/dev/null || echo "No artifacts found"
+      - name: Generate and verify release checksums
+        run: |
+          sha256sum piz-*.tar.gz piz-*.zip piz-*.msi > checksums.txt
+          test "$(wc -l < checksums.txt)" -eq 6
+          sha256sum -c checksums.txt
 
       - name: Generate release notes from CHANGELOG
         shell: bash
@@ -153,6 +156,7 @@ jobs:
             piz-*.tar.gz
             piz-*.zip
             piz-*.msi
+            checksums.txt
 
   update-homebrew:
     name: Update Homebrew Tap

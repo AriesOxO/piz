@@ -45,7 +45,7 @@ pub struct T {
     pub edit: &'static str,
     pub edit_prompt: &'static str,
     pub regenerate: &'static str,
-    pub regenerate_short: &'static str,
+    pub menu_hint: &'static str,
     pub regenerating: &'static str,
     pub exit_code: &'static str,
 
@@ -138,12 +138,12 @@ static ZH: T = T {
     yes_execute: "是，执行（我了解风险）",
     no_cancel: "否，取消",
     edit_command: "编辑命令",
-    execute: "[Y] 执行",
-    cancel: "[n] 取消",
-    edit: "[e] 编辑",
+    execute: "执行",
+    cancel: "取消",
+    edit: "编辑",
     edit_prompt: "编辑命令",
     regenerate: "重新生成",
-    regenerate_short: "[r] 重新生成",
+    menu_hint: "↑↓ 选择，回车确认",
     regenerating: "重新生成中...",
     exit_code: "退出码",
 
@@ -159,7 +159,7 @@ static ZH: T = T {
     wizard_title: "⚙ piz 配置向导",
     select_backend: "选择默认 LLM 后端",
 
-    auto_confirm_prompt: "安全命令是否自动执行（不弹出确认）？",
+    auto_confirm_prompt: "自动执行白名单内的只读命令？",
     extra_backends: "是否配置其他后端？",
     config_saved: "✔ 配置已保存：",
     config_validated: "✔ 配置验证通过。",
@@ -181,7 +181,8 @@ static ZH: T = T {
     chat_hint: "输入你的请求，或 'exit'/'quit' 退出。",
     bye: "再见！",
 
-    chat_help_desc: "/help - 显示可用命令  /clear - 清除历史  /history - 查看历史",
+    chat_help_desc:
+        "/help - 显示可用命令  /clear - 清除历史  /history - 查看历史  /detail - 切换详细解释",
     chat_clear_desc: "清除对话历史",
     chat_history_desc: "查看对话历史",
     chat_cleared: "对话历史已清除。",
@@ -222,12 +223,12 @@ static EN: T = T {
     yes_execute: "Yes, execute (I understand the risks)",
     no_cancel: "No, cancel",
     edit_command: "Edit command",
-    execute: "[Y] Execute",
-    cancel: "[n] Cancel",
-    edit: "[e] Edit",
+    execute: "Execute",
+    cancel: "Cancel",
+    edit: "Edit",
     edit_prompt: "Edit command",
     regenerate: "Regenerate",
-    regenerate_short: "[r] Regenerate",
+    menu_hint: "↑↓ to select, Enter to confirm",
     regenerating: "Regenerating...",
     exit_code: "Exit code",
 
@@ -243,7 +244,7 @@ static EN: T = T {
     wizard_title: "⚙ piz configuration wizard",
     select_backend: "Select default LLM backend",
 
-    auto_confirm_prompt: "Auto-execute safe commands without confirmation?",
+    auto_confirm_prompt: "Auto-execute allowlisted read-only commands?",
     extra_backends: "Configure additional backends now?",
     config_saved: "✔ Config saved:",
     config_validated: "✔ Config validated successfully.",
@@ -265,7 +266,7 @@ static EN: T = T {
     chat_hint: "Type your request, or 'exit'/'quit' to leave.",
     bye: "Bye!",
 
-    chat_help_desc: "/help - Show commands  /clear - Clear history  /history - View history",
+    chat_help_desc: "/help - Show commands  /clear - Clear history  /history - View history  /detail - Toggle explanations",
     chat_clear_desc: "Clear chat history",
     chat_history_desc: "View chat history",
     chat_cleared: "Chat history cleared.",
@@ -340,11 +341,7 @@ mod tests {
             assert!(!tr.edit.is_empty(), "{:?}: edit", lang);
             assert!(!tr.edit_prompt.is_empty(), "{:?}: edit_prompt", lang);
             assert!(!tr.regenerate.is_empty(), "{:?}: regenerate", lang);
-            assert!(
-                !tr.regenerate_short.is_empty(),
-                "{:?}: regenerate_short",
-                lang
-            );
+            assert!(!tr.menu_hint.is_empty(), "{:?}: menu_hint", lang);
             assert!(!tr.regenerating.is_empty(), "{:?}: regenerating", lang);
             assert!(!tr.exit_code.is_empty(), "{:?}: exit_code", lang);
             assert!(!tr.no_piz_record.is_empty(), "{:?}: no_piz_record", lang);
